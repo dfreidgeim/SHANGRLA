@@ -1,7 +1,6 @@
 import math
 import numpy as np
 import scipy as sp
-import mpmath as mp
 import warnings
 
 from .truncmix_helpers import (
@@ -590,15 +589,25 @@ class NonnegMean:
         N = self.N
         t = self.t
 
-        # Extract hyperparameters or set defaults
         a1 = getattr(self, "a1", 0.1)
         a2 = getattr(self, "a2", 17.9)
+        if a1 <= 0 or a2 <= 0:  
+            raise ValueError("Truncated Beta prior parameters a1 and a2 must be positive.")
 
         lamj = np.zeros(len(x))
         if len(x) == 0:
             return lamj
+        _, _, _, m = self.sjm(N, t, x)  # checks int N and len(x) <= N; computes null means m
 
-        is_ternary = np.all(np.isin(x, [0.0, 0.5, 1.0]))
+        force_general = kwargs.get("force_general", getattr(self, "force_general", False))
+
+        # determine if 
+        is_ternary = (
+            not force_general 
+            and np.isclose(u, 1.0)
+            and np.isclose(t, 0.5)
+            and np.all(np.isin(x, [0.0, 0.5, 1.0]))
+        )
 
         if is_ternary and not np.isfinite(N):
 
@@ -650,17 +659,14 @@ class NonnegMean:
             j_t, k_t, h_t = 0, 0, 0
             h_t_J, h_t_K = 0, 0
             mu_prod_log = 0.0
-            S_j = 0.0  # Added for running total
 
             eta_t = (a1 + 0.5**(a1 + a2) / I_Beta_array[0, 0]) / (a1 + a2)
 
             for j, x_val in enumerate(x):
-                N_remaining = self.N - j
-                t_adj = (self.N * t - S_j) / N_remaining if N_remaining > 0 else t
+                t_adj = m[j]
 
                 if t_adj <= 0.0 or t_adj >= 1.0:
-                 break # default lam_j to 0 for future times to avoid division by 0
-
+                    break  # default lam_j to 0 for future times
 
                 lam_j = 0.0
                 if eta_t > t_adj:
@@ -715,9 +721,17 @@ class NonnegMean:
 
             dps_accuracy = getattr(self, "dps_accuracy", 8) 
             max_safe_dim = getattr(self, "max_safe_dim", 20000)
-            audit_cutoff = getattr(self, "matrix_trunc_dim", len(scaled_x))
+            audit_cutoff = len(scaled_x)
 
-            log_I_Beta_array = _precompute_log_I_Beta(audit_cutoff, scaled_t, a1, a2, max_safe_dim) # generate matrix of log incomplete beta functions
+            # verify whether sufficient space to create matrix
+            if max_safe_dim is not None and audit_cutoff > max_safe_dim: 
+                required_gb = ((audit_cutoff + 1) ** 2 * 8) / (1024 ** 3) 
+                raise MemoryError( 
+                    f"Exact TruncMix(Beta) matrix ({audit_cutoff}x{audit_cutoff}) needs ~{required_gb:.2f} GB RAM, "
+                    f"exceeding max_safe_dim={max_safe_dim}. Pass max_safe_dim=None or a larger value to override."
+                )
+
+            log_I_Beta_array = _precompute_log_I_Beta(audit_cutoff, scaled_t, a1, a2) # generate matrix of log incomplete beta functions
 
             zeta_vector = np.zeros(audit_cutoff + 1)
             zeta_vector[0] = 1.0
@@ -726,16 +740,10 @@ class NonnegMean:
 
             eta_t = np.exp(log_I_Beta_array[1, 0] - log_I_Beta_array[0, 0])
             h_t_1, h_t_2 = 0, 0
-            S_j = 0.0
             prev_window = None
 
             for j, x_val in enumerate(scaled_x):
-                
-                if np.isfinite(self.N):
-                    N_remaining = self.N - j
-                    t_adj = (self.N * scaled_t - S_j) / N_remaining if N_remaining > 0 else scaled_t
-                else:
-                    t_adj = scaled_t
+                t_adj = m[j] / u if np.isfinite(N) else scaled_t
 
                 if t_adj <= 0.0 or t_adj >= 1.0:
                     break # default lam_j to 0 for future times to avoid division by 0
@@ -745,12 +753,10 @@ class NonnegMean:
                 if eta_t > t_adj:
                     lam_j = (eta_t - t_adj) / (t_adj * (1 - t_adj)) # calculate the bet based on current posterior mean (eta_t)
                 
-                lamj[j] = lam_j
-                S_j += x_val
+                lamj[j] = lam_j / u # CHECK if correct
 
-                # Prevent index out-of-bounds if audit_cutoff was restricted by matrix_trunc_dim
-                if h_t_1 >= audit_cutoff or h_t_2 >= audit_cutoff:
-                    continue
+                if j == len(scaled_x) - 1: # CHECK if correct
+                    break 
 
                 # Update coefficient arrays
                 if x_val != t_adj:
@@ -797,13 +803,20 @@ class NonnegMean:
         if not np.all(np.isin(x, [0.0, 1.0])):
             raise ValueError("trunc_mix_beta_binomial requires strictly binary {0, 1} data.")
             
+        if not (np.isclose(self.u, 1.0) and np.isclose(self.t, 0.5)): 
+            raise ValueError("trunc_mix_beta_binomial requires u=1.0 and t=0.5.")
+
         t = self.t
+        a1 = getattr(self, "BB_prior_a1", 1.0)
+        a2 = getattr(self, "BB_prior_a2", 1.0)
+        if a1 <= 0 or a2 <= 0:
+            raise ValueError("Beta-Binomial prior parameters must be positive.")
+
         lamj = np.zeros(len(x))
         if len(x) == 0:
             return lamj
-            
-        a1 = getattr(self, "BB_prior_a1", 1.0)
-        a2 = getattr(self, "BB_prior_a2", 1.0)
+
+        _, _, _, m = self.sjm(self.N, t, x)  # checks int N and len(x) <= N; computes null means m
         
         # Setup PMF dynamically
         BB_pmf_array = _create_recursive_Beta_Binomial_array(self.N, (a1, a2))
@@ -817,9 +830,7 @@ class NonnegMean:
         eta_t = np.dot(indices / self.N, BB_pmf_array) / C_BB
 
         for j, x_val in enumerate(x):
-            N_remaining = self.N - j
-            t_adj = (self.N * t - S_j) / N_remaining if N_remaining > 0 else t
-
+            t_adj = m[j]
             if t_adj <= 0.0 or t_adj >= 1.0:
                 break # default lam_j to 0 for future times to avoid division by 0
 
@@ -856,22 +867,29 @@ class NonnegMean:
         if not np.all(np.isin(x, [0.0, 0.5, 1.0])):
             raise ValueError("trunc_mix_dirichlet requires strictly ternary {0, 0.5, 1} data.")
 
-        t = self.t
+        if not (np.isclose(self.u, 1.0) and np.isclose(self.t, 0.5)): 
+            raise ValueError("trunc_mix_dirichlet requires u=1.0 and t=0.5.") 
+        
+        t = self.t            
+        a_ones = getattr(self, "DT_prior_ones", 0.1)
+        a_halves = getattr(self, "DT_prior_halves", 4)
+        a_zeros = getattr(self, "DT_prior_zeros", 15.9)
+        n_nodes = getattr(self, "DT_n_nodes", 15)
+
+        if a_ones <= 0 or a_halves <= 0 or a_zeros <= 0:
+            raise ValueError("Dirichlet prior parameters must be positive.")
+
         lamj = np.zeros(len(x))
         if len(x) == 0:
             return lamj
-            
-        a_ones = getattr(self, "DT_prior_ones", 1.0)
-        a_halves = getattr(self, "DT_prior_halves", 1.0)
-        a_zeros = getattr(self, "DT_prior_zeros", 1.0)
-        n_nodes = getattr(self, "DT_n_nodes", 15)
+        
+        _, _, _, m = self.sjm(self.N, t, x)  # checks int N and len(x) <= N; computes null means m
 
         j_t, k_t, u_t = 0, 0, 0
-        S_j = 0.0
 
         for j, x_val in enumerate(x):
             N_remaining = self.N - j
-            t_adj = (self.N * t - S_j) / N_remaining if N_remaining > 0 else t
+            t_adj = m[j]
 
             if t_adj <= 0.0 or t_adj >= 1.0:
                 break # default lam_j to 0 for future times to avoid division by 0

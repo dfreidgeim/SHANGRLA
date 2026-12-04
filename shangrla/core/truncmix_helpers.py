@@ -99,19 +99,16 @@ def _precompute_log_I_Beta(size, mu, a1, a2):
 
 
     log_I_Beta = np.empty((size+1,size+1), dtype=np.float64)
-    log2 = np.log(2)
-
     m_array = np.arange(size+1)
-
-    # Row 0 (l=0): Evaluate exactly using mp.quad to required precision
-    mp.mp.dps = 50
-
     log_row_0 = np.empty(size+1, dtype=np.float64)
+   
+    # Row 0 (l=0): Evaluate exactly using mp.quad to required precision
 
-    for m in range(size+1):
-        # Integrand for l=0: b^(a1-1) * (1-b)^(m+a2-1)
-        integral = mp.quad(lambda x: mp.exp((a1 - 1) * mp.log(x) + (m + a2 - 1) * mp.log(1 - x)), [mu, 1.0])
-        log_row_0[m] = float(mp.log(integral))
+    with mp.workdps(50):
+        for m in range(size+1):
+            # Integrand for l=0: b^(a1-1) * (1-b)^(m+a2-1)
+            integral = mp.quad(lambda x: mp.exp((a1 - 1) * mp.log(x) + (m + a2 - 1) * mp.log(1 - x)), [mu, 1.0])
+            log_row_0[m] = float(mp.log(integral))
    
     log_I_Beta[0, :] = log_row_0
 
@@ -209,7 +206,7 @@ def _get_sequential_truncation_window(log_zeta, log_phi, log_I_Beta, dps_accurac
 
 
 def _create_recursive_Beta_Binomial_array(N,alpha):
-    # creates pmf on 0<=J<=N using recursive equations
+   # creates unnormalized pmf truncated to int(N/2) <= J <= N (0 below midpoint by design)
 
     pmf = np.zeros((N + 1))
     midpoint = int(N/2)
@@ -267,7 +264,7 @@ def _calculate_RIP_null(b_posterior, j_t, k_t, N_remaining):
     B = b1 * (1 - delta) + b0 * (1 - 3 * delta) - 2 * b05 * delta
     C = b0 * delta * (1 - delta)
 
-    p0 = (B + math.sqrt(B**2 + 8 * C)) / 4.0
+    p0 = (B + math.sqrt(max(0.0, B**2 + 8 * C))) / 4.0
 
     return np.array([p0 + delta, p0, 1.0 - 2*p0 - delta])
 
