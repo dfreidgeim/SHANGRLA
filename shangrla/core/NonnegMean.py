@@ -5,8 +5,7 @@ import warnings
 
 from .truncmix_helpers import (
     _update_I_Beta_curr,
-    _update_zeta_array_row,
-    _update_phi_array_row,
+    _update_coefficient_vector,
     _create_recursive_Beta_Binomial_array,
     _update_Beta_Binomial_array,
     _calculate_RIP_null,
@@ -573,35 +572,61 @@ class NonnegMean:
         lamj = np.maximum(0, np.minimum(c / t_adj, lamj))
         return lamj
 
-
-
-
     def trunc_mix_beta(self, x: np.array, **kwargs) -> np.array:
-        """
-        TruncMix(Beta) estimator for With-Replacement (WR) and Without-Replacement (WoR) ternary data suitable for ballot-polling audits.
-        
-        Extracts parameters from `self`:
-        - a1, a2: Beta prior parameters
-        - matrix_trunc_dim: Truncation dimension for WoR
-        - zeta_vector, I_Beta_array, ell: Pre-initialized arrays for WoR computations
-        """
+        """  
+        TruncMix-Beta betting strategy for bounded data in [0, u].  
+
+        Computes the predictable posterior mean eta_j under a Beta(a1, a2) prior truncated to the alternative space 
+        [t/u, 1], and sets the normalized bet  lam_j := (0 v (eta_j - t_adj) / (t_adj * (1 - t_adj))) / u, 
+        where t_adj is the rescaled without-replacement null mean from sjm() (or t/u if N=np.inf).  
+
+        If N is finite, assumes sampling without replacement.  
+        If N is infinite, assumes sampling with replacement.  
+
+        Automatically routes to fast closed-form/recursive implementations when u=1, t=0.5,  
+        and x is strictly ternary in {0, 0.5, 1} (unless force_general=True); otherwise uses  
+        the general [0, u] implementation via rescaling to [0, 1].  
+
+        Parameters  
+        ----------  
+        x: np.array  
+            input data in [0, u]  
+        attributes used:  
+            prior: tuple of 2 positive floats (default (0.1, 17.9))  
+                (a1, a2) parameters of the truncated Beta prior  
+            matrix_trunc_dim: int (default depends on N)  
+                truncation dimension for 0.5-ballot polynomials in the WoR ternary data implementation  
+            dps_accuracy: positive float (default 8)  
+                decimal-place tail threshold for the sequential truncation window in the general [0, u] data implementation  
+            max_safe_dim: int or None (default 20000)  
+                upper limit on len(x) for allocating the (len(x)+1) x (len(x)+1) incomplete Beta  
+                matrix in the general [0, u] data implementation; set to None to disable  
+            force_general: bool (default False)  
+                if True, forces the general [0, u] implementation even for ternary {0, 0.5, 1} data  
+
+        Returns  
+        -------  
+        lamj: np.array  
+            sequence of bets for each draw in x  
+        """  
         u = self.u
         N = self.N
         t = self.t
 
-        a1 = getattr(self, "a1", 0.1)
-        a2 = getattr(self, "a2", 17.9)
+        a1, a2 = getattr(self, "prior", (0.1, 17.9))  
         if a1 <= 0 or a2 <= 0:  
-            raise ValueError("Truncated Beta prior parameters a1 and a2 must be positive.")
+            raise ValueError("Truncated Beta prior parameters (a1, a2) must be positive.")  
 
         lamj = np.zeros(len(x))
         if len(x) == 0:
             return lamj
         _, _, _, m = self.sjm(N, t, x)  # checks int N and len(x) <= N; computes null means m
 
+        x = np.asarray(x, dtype=float)
+
         force_general = kwargs.get("force_general", getattr(self, "force_general", False))
 
-        # determine if 
+        # Determine if data setting qualifies for the fast algorithm for ternary {0, 0.5, 1} data
         is_ternary = (
             not force_general 
             and np.isclose(u, 1.0)
@@ -612,7 +637,7 @@ class NonnegMean:
         if is_ternary and not np.isfinite(N):
 
             # With Replacement (WR) ternary data
-            scale_factor = 1 / (1 - sp.stats.beta.cdf(0.5, a1, a2))
+            scale_factor = 1 / sp.stats.beta.sf(0.5, a1, a2)
             Beta_a1_a2 = sp.special.beta(a1, a2)
             B_05 = Beta_a1_a2 / scale_factor
             C_0 = (0.5**(a1 + a2)) / B_05
@@ -639,8 +664,6 @@ class NonnegMean:
             matrix_trunc_dim = getattr(self, "matrix_trunc_dim", get_trunc_dim(N))
             
             audit_cutoff = len(x)
-            if audit_cutoff == 0:
-                return lamj
                 
             # initialise coefficient arrays and arrays of incomplete beta functions
             zeta_vector = np.zeros(audit_cutoff)
@@ -649,14 +672,14 @@ class NonnegMean:
             phi_vector[0] = 1.0
             
             I_Beta_array = np.zeros((matrix_trunc_dim + 1, matrix_trunc_dim + 1))
-            I_Beta_array[0, 0] = sp.special.beta(a1, a2) * (1 - sp.stats.beta.cdf(t, a1, a2))
+            I_Beta_array[0, 0] = sp.special.beta(a1, a2) * sp.stats.beta.sf(t, a1, a2)
             
             ell_orig = np.arange(audit_cutoff)
             ell = ell_orig[:, None]
             emm = ell_orig[None, :]
 
             log2 = np.log(2)
-            j_t, k_t, h_t = 0, 0, 0
+            j_t, k_t = 0, 0
             h_t_J, h_t_K = 0, 0
             mu_prod_log = 0.0
 
@@ -673,7 +696,6 @@ class NonnegMean:
                     lam_j = (eta_t - t_adj) / (t_adj * (1 - t_adj))
                 
                 lamj[j] = lam_j
-                S_j += x_val
                 
                 if not ((x_val == 0.5) and (t_adj == 0.5)):
                     I_Beta_array = _update_I_Beta_curr(
@@ -683,15 +705,14 @@ class NonnegMean:
 
                 if x_val == 0.5:
                     if t_adj < 0.5:
-                        zeta_vector = _update_zeta_array_row(zeta_vector, t_adj, h_t_J, use_scale=1)
+                        zeta_vector = _update_coefficient_vector(zeta_vector, t_adj, h_t_J, use_scale=1)
                         h_t_J += 1
                     elif t_adj > 0.5:
-                        phi_vector = _update_phi_array_row(phi_vector, t_adj, h_t_K, use_scale=1)
+                        phi_vector = _update_coefficient_vector(phi_vector, t_adj, h_t_K, use_scale=1)
                         h_t_K += 1
 
                 j_t += (x_val == 1)
                 k_t += (x_val == 0)
-                h_t += (x_val == 0.5)
 
                 h_J = min(h_t_J, matrix_trunc_dim)
                 h_K = min(h_t_K, matrix_trunc_dim)
@@ -733,10 +754,13 @@ class NonnegMean:
 
             log_I_Beta_array = _precompute_log_I_Beta(audit_cutoff, scaled_t, a1, a2) # generate matrix of log incomplete beta functions
 
-            zeta_vector = np.zeros(audit_cutoff + 1)
-            zeta_vector[0] = 1.0
-            phi_vector = np.zeros(audit_cutoff + 1)
-            phi_vector[0] = 1.0
+            zeta_vector = np.array([1.0])
+            phi_vector = np.array([1.0])
+
+            # Local windowing is guaranteed to be unimodal iff prior log-density is concave on [scaled_t, 1]  
+            use_window = (a2 >= 1.0) and (
+                (1.0 - a1) * (1.0 - scaled_t) ** 2 <= (a2 - 1.0) * scaled_t ** 2  
+            )
 
             eta_t = np.exp(log_I_Beta_array[1, 0] - log_I_Beta_array[0, 0])
             h_t_1, h_t_2 = 0, 0
@@ -753,9 +777,9 @@ class NonnegMean:
                 if eta_t > t_adj:
                     lam_j = (eta_t - t_adj) / (t_adj * (1 - t_adj)) # calculate the bet based on current posterior mean (eta_t)
                 
-                lamj[j] = lam_j / u # CHECK if correct
+                lamj[j] = lam_j / u
 
-                if j == len(scaled_x) - 1: # CHECK if correct
+                if j == len(scaled_x) - 1: # skip unused posterior update after final draw
                     break 
 
                 # Update coefficient arrays
@@ -772,7 +796,7 @@ class NonnegMean:
                     log_zeta = np.log(zeta_vector)
                     log_phi = np.log(phi_vector)
 
-                L1, U1, L2, U2 = _get_sequential_truncation_window(log_zeta, log_phi, log_I_Beta_array, dps_accuracy=dps_accuracy, prev_window=prev_window)
+                L1, U1, L2, U2 = _get_sequential_truncation_window(log_zeta, log_phi, log_I_Beta_array, dps_accuracy=dps_accuracy, prev_window=prev_window, use_window=use_window)
                 prev_window = L1, U1, L2, U2
 
                 # Calculate next posterior mean (eta_{t+1})
@@ -789,13 +813,31 @@ class NonnegMean:
                 eta_t = np.exp(log_numerator_sum - sp.special.logsumexp(combined_grid))
 
         return lamj
-
-    
+   
     def trunc_mix_beta_binomial(self, x: np.array, **kwargs) -> np.array:
-        """
-        TruncMix Beta-Binomial estimator for binary Without-Replacement (WoR) data.
-        Requires finite N and strictly {0, 1} data. The upper bound u is ignored.
-        """
+        """  
+        TruncMix(Beta-Binomial) betting strategy for binary {0, 1} data drawn without replacement from a finite population.  
+
+        Places a Beta-Binomial(N, a1, a2) prior over the population total J, truncated to the alternative space J >= int(N/2), 
+        updates the discrete posterior sequentially, and sets lam_j := 0 v (eta_j - t_adj) / (t_adj * (1 - t_adj)),  
+        where eta_j is the posterior predictive mean of the remaining population and t_adj is the without-replacement 
+        null mean from sjm().  
+
+        Requires finite integer N, u=1, t=0.5, and strictly binary {0, 1} observations.  
+
+        Parameters  
+        ----------  
+        x: np.array  
+            input data with values in {0, 1}  
+        attributes used:  
+            prior: tuple of 2 positive floats (default (0.1, 17.9))  
+                (a1, a2) parameters of the Beta-Binomial prior (same format as trunc_mix_beta)  
+
+        Returns  
+        -------  
+        lamj: np.array  
+            sequence of bets for each draw in x  
+        """  
         if np.isinf(self.N):
             raise ValueError("trunc_mix_beta_binomial requires a finite population size N (WoR).")
             
@@ -807,10 +849,9 @@ class NonnegMean:
             raise ValueError("trunc_mix_beta_binomial requires u=1.0 and t=0.5.")
 
         t = self.t
-        a1 = getattr(self, "BB_prior_a1", 1.0)
-        a2 = getattr(self, "BB_prior_a2", 1.0)
-        if a1 <= 0 or a2 <= 0:
-            raise ValueError("Beta-Binomial prior parameters must be positive.")
+        a1, a2 = getattr(self, "prior", (0.1, 17.9))  
+        if a1 <= 0 or a2 <= 0:  
+            raise ValueError("Beta-Binomial prior parameters (a1, a2) must be positive.")  
 
         lamj = np.zeros(len(x))
         if len(x) == 0:
@@ -824,7 +865,6 @@ class NonnegMean:
         C_BB = BB_pmf_array.sum()
         
         j_t, k_t = 0, 0
-        S_j = 0.0
         
         # Initial bet before data
         eta_t = np.dot(indices / self.N, BB_pmf_array) / C_BB
@@ -841,7 +881,6 @@ class NonnegMean:
             lamj[j] = lam_j
             
             # Update state variables
-            S_j += x_val
             j_t += (x_val == 1.0)
             k_t += (x_val == 0.0)
             
@@ -856,10 +895,30 @@ class NonnegMean:
         return lamj
 
     def trunc_mix_dirichlet(self, x: np.array, **kwargs) -> np.array:
-        """
-        TruncMix Dirichlet estimator for ternary Without-Replacement (WoR) data.
-        Requires finite N and strictly {0, 0.5, 1} data. The upper bound u is ignored.
-        """
+        """  
+        TruncMix(Dirichlet) betting strategy for ternary {0, 0.5, 1} data drawn without replacement from a finite population.  
+
+        Approximates the posterior mean b_j = (b_1, b_0, b_05) of a Dirichlet(a_ones, a_zeros, a_halves) distribution truncated 
+        to p_1 + 0.5 * p_05 >= t_adj via Gauss-Legendre quadrature, finds the KL-minimising (RIP) ternary null distribution 
+        mu_null, and sets lam_j := 0 v (b_1 / mu_null_1 - b_0 / mu_null_0).  
+
+        Requires finite integer N, u=1, t=0.5, and strictly ternary {0, 0.5, 1} observations.  
+
+        Parameters  
+        ----------  
+        x: np.array  
+            input data with values in {0, 0.5, 1}  
+        attributes used:  
+            prior: tuple of 3 positive floats (default (0.1, 15.9, 4.0))  
+                (a_ones, a_zeros, a_halves) Dirichlet prior weights for 1, 0 and 0.5 observations  
+            n_nodes: int > 0 (default 15)  
+                number of Gauss-Legendre quadrature nodes used to approximate the truncated posterior mean  
+
+        Returns  
+        -------  
+        lamj: np.array  
+            sequence of bets for each draw in x  
+        """  
         if np.isinf(self.N):
             raise ValueError("trunc_mix_dirichlet requires a finite population size N (WoR).")
 
@@ -871,13 +930,11 @@ class NonnegMean:
             raise ValueError("trunc_mix_dirichlet requires u=1.0 and t=0.5.") 
         
         t = self.t            
-        a_ones = getattr(self, "DT_prior_ones", 0.1)
-        a_halves = getattr(self, "DT_prior_halves", 4)
-        a_zeros = getattr(self, "DT_prior_zeros", 15.9)
-        n_nodes = getattr(self, "DT_n_nodes", 15)
+        a_ones, a_zeros, a_halves = getattr(self, "prior", (0.1, 15.9, 4.0))  
+        n_nodes = getattr(self, "n_nodes", 15)  
 
-        if a_ones <= 0 or a_halves <= 0 or a_zeros <= 0:
-            raise ValueError("Dirichlet prior parameters must be positive.")
+        if a_ones <= 0 or a_zeros <= 0 or a_halves <= 0 :  
+            raise ValueError("Dirichlet prior parameters (a_ones, a_zeros, a_halves) must be positive.")  
 
         lamj = np.zeros(len(x))
         if len(x) == 0:
@@ -905,13 +962,11 @@ class NonnegMean:
                 lam_j = max(0.0, (b_posterior[0] / mu_null[0]) - (b_posterior[1] / mu_null[1]))
             lamj[j] = lam_j
             
-            S_j += x_val
             j_t += (x_val == 1.0)
             k_t += (x_val == 0.0)
             u_t += (x_val == 0.5)
 
         return lamj
-
 
     def lam_to_eta(self, lam: np.array, mu: np.array) -> np.array:
         """

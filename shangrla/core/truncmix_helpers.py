@@ -4,48 +4,28 @@ import scipy as sp
 import mpmath as mp
 
 
+def _update_coefficient_vector(coeff_vector, mu_t, degree, use_scale=1):  
+    """  
+    Updates 1D polynomial coefficient vector (zeta in powers of b when mu_t < 0.5,  
+    or phi in powers of 1 - b when mu_t > 0.5) after observing a 0.5 ballot.  
+    """  
+    next_coeffs = np.empty(degree + 2, dtype=coeff_vector.dtype)  
 
-def _update_zeta_array_row(zeta_vector, mu_t, h_t_J, use_scale = 1):
-    # updates zeta vector according to recursion formula in Section X of paper
+    r = min(mu_t, 1.0 - mu_t)  # mu_t for zeta (mu_t < 0.5), 1 - mu_t for phi (mu_t > 0.5)  
+    shift = 1.0 - 2.0 * r  # 1 - 2*mu_t for zeta, 2*mu_t - 1 for phi  
+    scale = 1.0 / (2.0 * r * (1.0 - r)) if use_scale else 1.0  
 
-    next_zeta = np.empty(h_t_J + 2, dtype=zeta_vector.dtype)
+    next_coeffs[0] = coeff_vector[0] * r * scale  
+    next_coeffs[1:degree + 1] = (coeff_vector[0:degree] * shift + coeff_vector[1:degree + 1] * r) * scale  
+    next_coeffs[degree + 1] = coeff_vector[degree] * shift * scale  
 
-    scale = 1.0 /(2 * mu_t * (1 - mu_t)) if use_scale else 1
-
-    # l = 0
-    next_zeta[0] = zeta_vector[0] *mu_t * scale
-    # 1 <= l <= h_t_J-1
-    next_zeta[1:h_t_J+1] = (zeta_vector[0:h_t_J] * (1 - 2*mu_t) + zeta_vector[1:h_t_J+1] * mu_t) *scale
-    # l = h_t_J
-    next_zeta[h_t_J+1] = zeta_vector[h_t_J] * (1 - 2*mu_t) * scale
-
-    return next_zeta
-
-def _update_phi_array_row(phi_vector, mu_t, h_t_K, use_scale = 1):
-    # updates last row of eta_array according to recursion formula. 
-    # Done in log space to ensure numerical stability
-
-    next_phi = np.empty(h_t_K + 2, dtype=phi_vector.dtype)
-
-    scale = 1.0 /(2 * mu_t * (1 - mu_t)) if use_scale else 1
-
-    # m = 0
-    next_phi[0] = phi_vector[0] *(1-mu_t) * scale
-
-    # 1 <= m <= u_t^K-1
-    next_phi[1:h_t_K+1] = (phi_vector[0:h_t_K] * (2*mu_t - 1) + phi_vector[1:h_t_K+1] * (1-mu_t)) *scale
- 
-    # m = u_t^K
-    next_phi[h_t_K+1] = phi_vector[h_t_K] * (2*mu_t-  1) * scale
-
-
-    return next_phi # new phi_vector
+    return next_coeffs  
 
 def _update_I_Beta_curr(I_Beta_array, j_t, k_t, h_t_J,h_t_K,X_i, a1, a2, ell, emm, mu_t, mu_prod_log, log2, matrix_trunc_dim):
-    ### inputs previous values of j_t,k_t,u_t and X_i and updates vector of Incomplete Beta functions
-
-    # exponential equality
-    #np.exp(-(j_t + k_t + a1 + a2 + l + m) * np.log(2) + mu_prod_log) = np.exp(-(j_t + a1 + l) * np.log(2) + mu_prod_log_J) * np.exp(-(k_t + a2 + m) * np.log(2) + mu_prod_log_K) 
+    """ Updates the 2D matrix of scaled upper incomplete Beta functions for WoR ternary data implementation
+    of TruncMix(Beta). Updates the active submatrix for X_i in {0, 1}, or appends a row (mu_t < 0.5) / column (mu_t > 0.5)  
+    up to size matrix_trunc_dim for X_i == 0.5.
+    """
 
 
     h_J = min(h_t_J, matrix_trunc_dim)
@@ -59,18 +39,16 @@ def _update_I_Beta_curr(I_Beta_array, j_t, k_t, h_t_J,h_t_K,X_i, a1, a2, ell, em
 
     if X_i == 1 or X_i == 0:
 
-        # FIX: split up mu_prod_log into row and column terms
+        # split up mu_prod_log to contribute roughly evenly to the row and column terms
         mu_prod_log_J = mu_prod_log*j_t/(j_t+k_t) if mu_prod_log else 0
         mu_prod_log_K = mu_prod_log*k_t/(j_t+k_t) if mu_prod_log else 0
 
 
         if X_i == 1:
-            # get ratio of I(a+1,b)/I(a,b) in terms of l, vector multiply all expressions
             Exp_term = np.exp(-(j_t + a1 + l) * log2 + mu_prod_log_J) * np.exp(-(k_t + a2 + m) * log2 + mu_prod_log_K) 
-            I_Beta_array[:h_J+1,:h_K+1] = (prev * (j_t + a1 + l) + Exp_term) / ((j_t + k_t + l + m + a1 + a2)*mu_t) # l should be vectorised
+            I_Beta_array[:h_J+1,:h_K+1] = (prev * (j_t + a1 + l) + Exp_term) / ((j_t + k_t + l + m + a1 + a2)*mu_t)
 
         elif X_i == 0:
-            # get ratio of I(a,b)/I(a,b+1) in terms of l, vector multiply all expressions
             Exp_term = np.exp(-(j_t + a1 + l) * log2 + mu_prod_log_J) * np.exp(-(k_t + a2 + m) * log2 + mu_prod_log_K) 
             I_Beta_array[:h_J+1,:h_K+1]  = (prev  * (k_t + a2 + m) - Exp_term) / ((j_t + k_t + l + m + a1 + a2) *(1-mu_t) )
 
@@ -92,11 +70,10 @@ def _update_I_Beta_curr(I_Beta_array, j_t, k_t, h_t_J,h_t_K,X_i, a1, a2, ell, em
 
 def _precompute_log_I_Beta(size, mu, a1, a2):
     """
-    Precomputes the size x size grid of log(B_{1/2}(a1+l, a2+m)).
-    Computes row 0 safely using quadrature integration, then builds subsequent rows 
-    using a numerically stable recurrence with logaddexp to prevent underflow.
+    Precomputes the (size + 1) x (size + 1) grid of log-incomplete-beta functions log(B_{mu}(a1 + l, a2 + m)).
+    Evaluates row 0 via mpmath quadrature (avoiding float64 underflow at large m), then builds subsequent rows 
+    via a logaddexp recurrence.
     """
-
 
     log_I_Beta = np.empty((size+1,size+1), dtype=np.float64)
     m_array = np.arange(size+1)
@@ -124,6 +101,11 @@ def _precompute_log_I_Beta(size, mu, a1, a2):
     return log_I_Beta
 
 def _update_row_array_general(row_vector, mu_t, X_t, h_t, type = 'zeta'):
+    """  
+    Updates the 1D polynomial coefficient vector (zeta in powers of b, or phi in powers of 1 - b)  
+    for the general TruncMix(Beta) implementation, renormalizing by its sum Z to prevent underflow.  
+    """  
+
     next_vector = np.zeros(h_t + 2, dtype=row_vector.dtype)
     
     # For zeta: Retain weight: mu_t * (1 - X_t); Shift weight: X_t - mu_t
@@ -144,55 +126,62 @@ def _update_row_array_general(row_vector, mu_t, X_t, h_t, type = 'zeta'):
     
     return next_vector, np.log(Z)
 
-def _get_sequential_truncation_window(log_zeta, log_phi, log_I_Beta, dps_accuracy=8, prev_window=None):
+def _get_sequential_truncation_window(log_zeta, log_phi, log_I_Beta, dps_accuracy=8, prev_window=None, use_window=True):
     """
-    Tracks the truncation window from the previous time step. 
-    Threshold directly controls accuracy: 20.0 ~ 8 dps, 25.0 ~ 10 dps.
+    Finds the bounding window (l_min, l_max, m_min, m_max) of all cells within  
+    dps_accuracy * ln(10) + ln(h1 * h2) of the grid peak, bounding total omitted  
+    tail mass across the current active h1 x h2 support below 10^(-dps_accuracy).  
+
+    When use_window=True and prev_window is provided (unimodal regime), adds padding
+    to prev_window of 4 indices in each dimension, and expands in any direction with 
+    significant mass until all elements fall below the cutoff (falling back to the full 
+    active grid if the box lands in -inf).  
+    When use_window=False or prev_window is None, scans the full active h1 x h2 grid.  
     """
 
-    threshold = dps_accuracy * np.log(10)
+    h1 = len(log_zeta)  
+    h2 = len(log_phi)  
+    threshold = dps_accuracy * np.log(10) + np.log(h1 * h2)
 
-    # Base Case: t=0 (No previous window
-    if prev_window is None:
-        h1 = len(log_zeta)
-        h2 = len(log_phi)
-        
-        # Slice log_I_Beta to match the lengths of the current probability vectors
-        sub_grid = log_zeta[:, None] + log_phi[None, :] + log_I_Beta[:h1, :h2]
-        
-        peak = np.max(sub_grid)
-        valid = np.where(sub_grid >= peak - threshold)
-        return (np.min(valid[0]), np.max(valid[0]), 
-                np.min(valid[1]), np.max(valid[1]))
-
-    # Unpack the exact bounds from time t-1
-    l_min_prev, l_max_prev, m_min_prev, m_max_prev = prev_window
-
-    # 2. Pad the Window (The "Search Box")
-    # Adding a ballot shifts the mass by at most 1 index. 
-    # A pad of 4 safely catches the movement while keeping the box tiny.
     pad = 4
-    l_start = max(0, l_min_prev - pad)
-    l_end   = min(len(log_zeta) - 1, l_max_prev + pad)
-    m_start = max(0, m_min_prev - pad)
-    m_end   = min(len(log_phi) - 1, m_max_prev + pad)
+    if not use_window or prev_window is None:  
+        l_start, l_end, m_start, m_end = 0, h1 - 1, 0, h2 - 1  
+    else:  
+        l_min_prev, l_max_prev, m_min_prev, m_max_prev = prev_window
+        l_start = max(0, l_min_prev - pad)
+        l_end = min(h1 - 1, l_max_prev + pad)  
+        m_start = max(0, m_min_prev - pad)
+        m_end = min(h2 - 1, m_max_prev + pad)  
 
-    # 3. Exact Math inside the Search Box
-    # Because the box is tiny (e.g., 40x40), this exact O(N^2) math is computationally 
-    # virtually free, taking microseconds.
-    sub_grid = (log_zeta[l_start:l_end+1, None] + 
-                log_phi[None, m_start:m_end+1] + 
-                log_I_Beta[l_start:l_end+1, m_start:m_end+1])
+    while True:  
+        sub_grid = (log_zeta[l_start:l_end + 1, None] + log_phi[None, m_start:m_end + 1] + log_I_Beta[l_start:l_end + 1, m_start:m_end + 1])
+        known_max = np.max(sub_grid)
 
-    known_max = np.max(sub_grid)
+        if not np.isfinite(known_max):  # box landed in clipped -inf region; scan full active grid  
+            if l_start == 0 and l_end == h1 - 1 and m_start == 0 and m_end == h2 - 1:  
+                return 0, h1 - 1, 0, h2 - 1  
+            l_start, l_end, m_start, m_end = 0, h1 - 1, 0, h2 - 1  
+            continue  
 
-    # 4. The Infallibility Check (Optional but guarantees rigor)
-    # If the values on the very edge of our search box are greater than the threshold,
-    # the mass moved faster than our pad, and we are leaking accuracy.
-    # (In a real audit, a pad of 4 is usually bulletproof, but you can add a while-loop 
-    # here to dynamically increase 'pad' if an edge violation occurs).
+        cutoff = known_max - threshold  
+        leak_top = (l_start > 0) and np.any(sub_grid[0, :] >= cutoff)  
+        leak_bottom = (l_end < h1 - 1) and np.any(sub_grid[-1, :] >= cutoff)  
+        leak_left = (m_start > 0) and np.any(sub_grid[:, 0] >= cutoff)  
+        leak_right = (m_end < h2 - 1) and np.any(sub_grid[:, -1] >= cutoff)  
 
-    # 5. Shave the Corners for the New Window
+        if not (leak_top or leak_bottom or leak_left or leak_right):  
+            break  
+
+        pad *= 2  
+        if leak_top:  
+            l_start = max(0, l_start - pad)  
+        if leak_bottom:  
+            l_end = min(h1 - 1, l_end + pad)  
+        if leak_left:  
+            m_start = max(0, m_start - pad)  
+        if leak_right:  
+            m_end = min(h2 - 1, m_end + pad)  
+
     # Find exactly which coordinates inside this box clear the threshold
     valid_2d = np.where(sub_grid >= known_max - threshold)
 
@@ -206,7 +195,8 @@ def _get_sequential_truncation_window(log_zeta, log_phi, log_I_Beta, dps_accurac
 
 
 def _create_recursive_Beta_Binomial_array(N,alpha):
-   # creates unnormalized pmf truncated to int(N/2) <= J <= N (0 below midpoint by design)
+    """Creates an unnormalized Beta-Binomial(N, alpha[0], alpha[1]) pmf truncated to int(N/2) <= J <= N """
+   
 
     pmf = np.zeros((N + 1))
     midpoint = int(N/2)
@@ -221,7 +211,10 @@ def _create_recursive_Beta_Binomial_array(N,alpha):
     return pmf
 
 def _update_Beta_Binomial_array(pmf, N, indices, a1, a2, j_t, k_t, X_t):
-
+    """  
+    Updates the unnormalized Beta-Binomial posterior pmf in place after observing a binary draw  
+    X_t in {0, 1} without replacement, returning the updated pmf and its normalizing sum C.  
+    """
 
     if X_t == 1:
         removal_var = j_t
@@ -255,25 +248,35 @@ def _update_Beta_Binomial_array(pmf, N, indices, a1, a2, j_t, k_t, X_t):
 
 
 def _calculate_RIP_null(b_posterior, j_t, k_t, N_remaining):
-    """ Calculates the KL-minimising ternary null distribution given by solution to Equation ()."""
+    """Calculates the KL-minimising (RIP) ternary null distribution for t=0.5."""
 
     b1,b0,b05 = b_posterior
-    delta = (k_t - j_t)/N_remaining # proportion of ballots to ''catch' up to the null boundary
+    delta = (k_t - j_t)/N_remaining # proportion of remaining ballots needed to catch up to the null boundary
 
-    # solve quadratic equ ation
+    # solve quadratic equation
     B = b1 * (1 - delta) + b0 * (1 - 3 * delta) - 2 * b05 * delta
     C = b0 * delta * (1 - delta)
 
-    p0 = (B + math.sqrt(max(0.0, B**2 + 8 * C))) / 4.0
+    p0 = (B + math.sqrt(max(0.0, B**2 + 8 * C))) / 4.0 # floored at 0 
 
     return np.array([p0 + delta, p0, 1.0 - 2*p0 - delta])
 
 def _calculate_truncated_dirichlet_mean_Gauss_Legendre(a_ones, a_zeros, a_halves, mu_t, n_nodes = 15):
-    """
-    Computes the posterior mean of a Dirichlet distribution truncated by the constraint $p_1 + 0.5 * p_{0.5} >= mu_t$. 
+    """  
+    Approximates the posterior mean of (p_1, p_0, p_05) ~ Dirichlet(a_ones, a_zeros, a_halves)  
+    truncated to the alternative region p_1 + 0.5 * p_05 >= mu_t.  
 
-    Evaluated via adaptive Gauss-Legendre quadrature dynamically mapped to the active probability mass. Exploits complete neutrality to collapse the integral: 
-        w ~ Beta(a_halves, a_ones + a_zeros) and X ~ Beta(a_ones, a_zeros) are strictly independent.
+    By the complete neutrality of the Dirichlet distribution (Connor & Mosimann, 1969,  
+    JASA 64(325), Section 2.4, pp. 199-200), the permutation (p_05, p_1, p_0) factorizes  
+    into two independent Beta variables:  
+    - w = p_05 ~ Beta(a_halves, a_ones + a_zeros), the proportion of 0.5 observations, and  
+    - X = p_1 / (1 - w) ~ Beta(a_ones, a_zeros), the share of 1s among non-0.5 observations.  
+
+    For each fixed w, the truncation constraint reduces to X >= (mu_t - 0.5 * w) / (1 - w),  
+    whose inner integral over X has a closed form via the Beta survival function (betaincc).  
+    The remaining 1D integral over w is approximated using n_nodes-point Gauss-Legendre  
+    quadrature mapped to [mu_w - 8 * sigma_w, mu_w + 8 * sigma_w] clipped to [0, 1],  
+    where mu_w and sigma_w are the mean and standard deviation of w.  
     """
 
     if mu_t <= 0:
